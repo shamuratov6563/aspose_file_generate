@@ -255,6 +255,14 @@ class DocumentDeadlineExceeded(Exception):
     """One document used up its whole DOC_TOTAL_TIMEOUT_SECONDS budget."""
 
 
+class UnconvertibleDocument(Exception):
+    """The downloaded bytes can never be rendered (password, wrong format).
+
+    Raised before LibreOffice runs so the document is recorded once, instead of
+    going through convert -> repair -> convert and failing identically twice.
+    """
+
+
 def make_deadline():
     """Start the clock for one document. None means no overall ceiling."""
     if DOC_TOTAL_TIMEOUT <= 0:
@@ -393,6 +401,155 @@ session.mount("http://", adapter)
 download_session = requests.Session()
 download_session.mount("https://", adapter)
 download_session.mount("http://", adapter)
+
+
+def safe_render_dpi(pdf_path: str, last_page: int, dpi: int = None) -> int:
+    """Lower the DPI for pages too big for Pillow at the normal setting.
+
+    Pillow refuses any image over Image.MAX_IMAGE_PIXELS (~179M pixels) as a
+    possible decompression bomb, so a poster- or banner-sized PDF page rendered
+    at 300 DPI fails outright. Pick the highest DPI, up to `dpi`, at which the
+    largest of the previewed pages still fits. Normal pages keep the full DPI.
+    """
+    dpi = dpi or PDF_DPI
+    limit = Image.MAX_IMAGE_PIXELS
+    if not limit:
+        return dpi
+    try:
+        info = pdfinfo_from_path(pdf_path, first_page=1, last_page=last_page)
+    except Exception:
+        return dpi
+    largest = 0.0
+    for key, value in info.items():
+        if "size" not in key.lower():
+            continue
+        match = re.search(r"([\d.]+)\s*x\s*([\d.]+)\s*pts", str(value))
+        if match:
+            w_in, h_in = float(match.group(1)) / 72, float(match.group(2)) / 72
+            largest = max(largest, w_in * h_in)
+    if not largest:
+        return dpi
+    # 90% of the limit leaves room for poppler rounding the page up a pixel.
+    fitting = int(((limit * 0.9) / largest) ** 0.5)
+    if fitting >= dpi:
+        return dpi
+    fitting = max(fitting, 1)
+    print(f"📐 PDF page is {largest:.0f} sq in -- rendering at {fitting} DPI instead "
+          f"of {dpi} to stay under Pillow's {limit}-pixel limit")
+    return fitting
+
+
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+# UTF-16LE stream name present in an OLE container that wraps an encrypted
+# OOXML document -- what a password-protected .docx/.pptx/.xlsx really is.
+OLE_ENCRYPTION_MARKER = "EncryptionInfo".encode("utf-16-le")
+# `ns0:`, `ns1:` ... prefixes are what Python's xml.etree writes when it
+# re-serializes XML it did not register namespaces for.
+_AUTO_NS_PREFIX = re.compile(rb"<ns\d+:")
+WELL_KNOWN_OOXML_PREFIXES = {
+    "http://schemas.openxmlformats.org/package/2006/content-types": None,
+    "http://schemas.openxmlformats.org/package/2006/relationships": None,
+    "http://schemas.openxmlformats.org/presentationml/2006/main": "p",
+    "http://schemas.openxmlformats.org/drawingml/2006/main": "a",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships": "r",
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main": "w",
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main": None,
+    "http://schemas.openxmlformats.org/package/2006/metadata/core-properties": "cp",
+    "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties": None,
+    "http://purl.org/dc/elements/1.1/": "dc",
+    "http://purl.org/dc/terms/": "dcterms",
+    "http://www.w3.org/2001/XMLSchema-instance": "xsi",
+    "http://schemas.openxmlformats.org/markup-compatibility/2006": "mc",
+}
+
+
+def _restore_ooxml_prefixes(data: bytes) -> bytes | None:
+    """Re-serialize an `ns0:`-prefixed part with the prefixes Office uses.
+
+    Returns None when the part needs no change. LibreOffice reads the package
+    manifest ([Content_Types].xml) and relationship parts by literal element
+    name, so `<ns0:Types>` is not recognised as `<Types>` and the whole file is
+    rejected with "source file could not be loaded".
+    """
+    from lxml import etree
+
+    if not _AUTO_NS_PREFIX.search(data[:2048]):
+        return None
+    root = etree.fromstring(data)
+    root_uri = etree.QName(root).namespace
+    nsmap = {}
+    for prefix, uri in root.nsmap.items():
+        if prefix and not re.fullmatch(r"ns\d+", prefix):
+            nsmap.setdefault(prefix, uri)
+            continue
+        wanted = WELL_KNOWN_OOXML_PREFIXES.get(uri, prefix)
+        if wanted is None and uri != root_uri:
+            # Only the root's own namespace may become the default one.
+            wanted = prefix
+        if wanted in nsmap and nsmap[wanted] != uri:
+            wanted = prefix
+        nsmap[wanted] = uri
+    rebuilt = etree.Element(root.tag, nsmap=nsmap)
+    for key, value in root.attrib.items():
+        rebuilt.set(key, value)
+    rebuilt.text = root.text
+    for child in list(root):
+        rebuilt.append(child)
+    etree.cleanup_namespaces(rebuilt)
+    return etree.tostring(rebuilt, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def prepare_office_file(path: str) -> None:
+    """Check a downloaded Office file before LibreOffice sees it.
+
+    - A password-protected file is an OLE container, not a zip: LibreOffice
+      cannot open it without the password, so raise UnconvertibleDocument.
+    - A zip whose package parts were rewritten with `ns0:` prefixes (seen on
+      uploads that went through a Python xml.etree slide/metadata edit) is
+      fixed in place.
+    - Anything that is neither zip nor OLE (an HTML error page, an empty file)
+      is not an Office document at all.
+    """
+    with open(path, "rb") as fh:
+        head = fh.read(8)
+
+    if head == OLE_MAGIC:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if OLE_ENCRYPTION_MARKER in data:
+            raise UnconvertibleDocument(
+                "password-protected (encrypted Office file) -- LibreOffice cannot open it "
+                "without the password; the uploader must re-upload it unprotected"
+            )
+        # A legacy binary .doc/.ppt. LibreOffice detects it by content even
+        # under a .docx/.pptx name, so let it through.
+        return
+
+    if not zipfile.is_zipfile(path):
+        preview = head.decode("latin-1", errors="replace")
+        raise UnconvertibleDocument(f"not an Office file (starts with {preview!r})")
+
+    fixed = {}
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            if not info.filename.endswith((".xml", ".rels")):
+                continue
+            try:
+                new = _restore_ooxml_prefixes(zf.read(info.filename))
+            except Exception as exc:
+                print(f"⚠️  Could not normalise {info.filename}: {exc}")
+                continue
+            if new is not None:
+                fixed[info.filename] = new
+        if not fixed:
+            return
+        tmp_path = path + ".fixing"
+        with zipfile.ZipFile(tmp_path, "w") as out:
+            for info in zf.infolist():
+                out.writestr(info, fixed.get(info.filename) or zf.read(info.filename))
+    os.replace(tmp_path, path)
+    print(f"🛠️  Restored standard XML prefixes in {len(fixed)} part(s): "
+          f"{', '.join(sorted(fixed))}")
 
 
 def get_pdf_page_count(pdf_path: str) -> int | None:
@@ -862,7 +1019,7 @@ def not_pdf_to_images_webp_libreoffice(
         print(f"🖼️  Converting PDF pages to images (max {max_slides} pages)...")
         pages = convert_from_path(
             pdf_path,
-            dpi=PDF_DPI,
+            dpi=safe_render_dpi(pdf_path, max_slides),
             first_page=1,
             last_page=max_slides,
             **raster_kwargs(deadline, "slide rasterization"),
@@ -924,7 +1081,7 @@ def pdf_to_images_webp(
         pdf_path,
         first_page=1,
         last_page=max_pages,
-        dpi=PDF_DPI,
+        dpi=safe_render_dpi(pdf_path, max_pages),
         **raster_kwargs(deadline, "pdf rasterization"),
     )
 
@@ -1462,6 +1619,7 @@ def generate_docs_for_soff(job):
         print(f"✅ Download completed in {download_time:.1f}s | File size: {file_size:.2f}MB")
         repaired = None
         if file_type in ['.pptx', '.ppt', '.doc', '.docx'] and os.path.exists(temp_path):
+            prepare_office_file(temp_path)
             try:
                 image_paths, pages_count = not_pdf_to_images_webp_libreoffice(
                     temp_path,
@@ -1614,6 +1772,10 @@ def generate_docs_for_soff(job):
         print(f"✅ COMPLETED doc_id={doc_id}")
         print(f"⏱️  Total time: {time.monotonic() - doc_start:.1f}s")
         print(f"{'='*80}\n")
+
+    except UnconvertibleDocument as e:
+        print(f"\n🚫 doc_id={doc_id} cannot be rendered: {e}")
+        record_failure(doc_id, f"unconvertible: {e}")
 
     except DocumentDeadlineExceeded as e:
         elapsed = time.monotonic() - doc_start
