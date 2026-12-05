@@ -420,6 +420,7 @@ def safe_render_dpi(pdf_path: str, last_page: int, dpi: int = None) -> int:
     except Exception:
         return dpi
     largest = 0.0
+    longest_side = 0.0
     for key, value in info.items():
         if "size" not in key.lower():
             continue
@@ -427,16 +428,33 @@ def safe_render_dpi(pdf_path: str, last_page: int, dpi: int = None) -> int:
         if match:
             w_in, h_in = float(match.group(1)) / 72, float(match.group(2)) / 72
             largest = max(largest, w_in * h_in)
+            longest_side = max(longest_side, w_in, h_in)
     if not largest:
         return dpi
     # 90% of the limit leaves room for poppler rounding the page up a pixel.
     fitting = int(((limit * 0.9) / largest) ** 0.5)
+    # WebP also caps each side at 16383 px, whatever the total.
+    fitting = min(fitting, int((WEBP_MAX_SIDE - 1) / longest_side))
     if fitting >= dpi:
         return dpi
     fitting = max(fitting, 1)
-    print(f"📐 PDF page is {largest:.0f} sq in -- rendering at {fitting} DPI instead "
-          f"of {dpi} to stay under Pillow's {limit}-pixel limit")
+    print(f"📐 PDF page is {largest:.0f} sq in (longest side {longest_side:.0f} in) -- "
+          f"rendering at {fitting} DPI instead of {dpi} to stay within Pillow and WebP limits")
     return fitting
+
+
+WEBP_MAX_SIDE = 16383
+
+
+def fit_for_webp(img):
+    """Shrink an image whose longest side is over WebP's 16383 px limit."""
+    longest = max(img.width, img.height)
+    if longest <= WEBP_MAX_SIDE:
+        return img
+    ratio = WEBP_MAX_SIDE / longest
+    size = (max(1, int(img.width * ratio)), max(1, int(img.height * ratio)))
+    print(f"   📐 Page is {img.width}x{img.height}, over the WebP limit -- shrinking to {size[0]}x{size[1]}")
+    return img.resize(size, Image.LANCZOS)
 
 
 OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -526,6 +544,11 @@ def prepare_office_file(path: str) -> None:
         return
 
     if not zipfile.is_zipfile(path):
+        if head.startswith(b"PK\x03\x04"):
+            raise UnconvertibleDocument(
+                "truncated or damaged upload -- it starts as a zip but the zip's "
+                "central directory (its end) is missing; the file in storage is incomplete"
+            )
         preview = head.decode("latin-1", errors="replace")
         raise UnconvertibleDocument(f"not an Office file (starts with {preview!r})")
 
@@ -1037,6 +1060,7 @@ def not_pdf_to_images_webp_libreoffice(
                 pil_img = pil_img.resize((max_width, new_height), Image.LANCZOS)
                 print(f"   📐 Page {i}: Resized {original_size[0]}x{original_size[1]} → {max_width}x{new_height}")
 
+            pil_img = fit_for_webp(pil_img)
             webp_path = os.path.join(output_folder, f"slide_{i}.webp")
             img_quality = quality if i == 1 else 5
             pil_img.convert("RGB").save(webp_path, "webp", quality=img_quality, method=6)
@@ -1091,6 +1115,7 @@ def pdf_to_images_webp(
             new_height = int(float(img.height) * ratio)
             img = img.resize((max_width, new_height))
 
+        img = fit_for_webp(img)
         img_path = os.path.join(output_folder, f"page_{i + 1}.webp")
         img.save(img_path, "WEBP", quality=quality)
 
