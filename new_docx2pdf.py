@@ -766,6 +766,22 @@ def configure_libreoffice_profile(profile_dir: str):
         print(f"⚠️ Could not configure LibreOffice profile: {e}")
 
 
+# Impress skips hidden slides when it writes a PDF. A deck whose slides are
+# all hidden then leaves it nothing to export, and the conversion fails with
+# "SfxBaseModel::impl_store ... failed: 0xc10 (Io Write 16)" -- no PDF, no hint
+# why. Previews should show the slides whether or not they are hidden.
+IMPRESS_PDF_TARGET = (
+    'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}'
+)
+
+
+def pdf_target_for(path: str) -> str:
+    """The --convert-to argument for one input file."""
+    if path.lower().endswith((".ppt", ".pptx", ".pps", ".ppsx", ".odp")):
+        return IMPRESS_PDF_TARGET
+    return "pdf"
+
+
 def not_pdf_to_images_webp_libreoffice(
     ppt_path,
     output_folder,
@@ -828,7 +844,7 @@ def not_pdf_to_images_webp_libreoffice(
         "--nodefault",
         "--nologo",
         f"-env:UserInstallation=file://{profile_dir}",
-        "--convert-to", "pdf",
+        "--convert-to", pdf_target_for(abs_ppt),
         "--outdir", abs_output,
         abs_ppt
     ]
