@@ -3,6 +3,7 @@ import os
 import re
 import resource
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -474,6 +475,53 @@ OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # UTF-16LE stream name present in an OLE container that wraps an encrypted
 # OOXML document -- what a password-protected .docx/.pptx/.xlsx really is.
 OLE_ENCRYPTION_MARKER = "EncryptionInfo".encode("utf-16-le")
+# Legacy binary formats encrypt in place instead of wrapping the document, so
+# the marker above never appears in them. Each format flags it in its header:
+#   .ppt -- the "Current User" stream's CurrentUserAtom.headerToken is
+#           0xF3D1C4DF for an encrypted file, 0xE391C05F otherwise ([MS-PPT]
+#           2.3.2). "EncryptedSummary" only exists when the properties are
+#           encrypted too, so it cannot be relied on alone.
+#   .doc -- the FIB at the start of "WordDocument" has wIdent 0xA5EC and bit
+#           fEncrypted (0x0100) in the flags word at offset 0x0A ([MS-DOC]
+#           2.5.2). That bit also covers XOR obfuscation, which is likewise
+#           a password.
+PPT_ENCRYPTED_TOKEN = 0xF3D1C4DF
+WORD_FIB_IDENT = 0xA5EC
+WORD_FIB_ENCRYPTED = 0x0100
+
+
+def legacy_office_is_encrypted(path: str) -> bool:
+    """True when a legacy .ppt/.doc says in its own header that it is encrypted.
+
+    False on anything it cannot read: an OLE file this cannot parse is left
+    to LibreOffice, never cancelled on a guess.
+    """
+    import olefile
+
+    try:
+        ole = olefile.OleFileIO(path)
+    except Exception:
+        return False
+    try:
+        if ole.exists("EncryptedSummary"):
+            return True
+        if ole.exists("Current User"):
+            atom = ole.openstream("Current User").read(16)
+            if len(atom) >= 16 and struct.unpack_from("<I", atom, 12)[0] == PPT_ENCRYPTED_TOKEN:
+                return True
+        if ole.exists("WordDocument"):
+            fib = ole.openstream("WordDocument").read(12)
+            if len(fib) >= 12:
+                ident = struct.unpack_from("<H", fib, 0)[0]
+                flags = struct.unpack_from("<H", fib, 0x0A)[0]
+                if ident == WORD_FIB_IDENT and flags & WORD_FIB_ENCRYPTED:
+                    return True
+    except Exception as exc:
+        print(f"⚠️  Could not read the OLE header of {path}: {exc}")
+        return False
+    finally:
+        ole.close()
+    return False
 # `ns0:`, `ns1:` ... prefixes are what Python's xml.etree writes when it
 # re-serializes XML it did not register namespaces for.
 _AUTO_NS_PREFIX = re.compile(rb"<ns\d+:")
@@ -547,7 +595,7 @@ def prepare_office_file(path: str) -> None:
     if head == OLE_MAGIC:
         with open(path, "rb") as fh:
             data = fh.read()
-        if OLE_ENCRYPTION_MARKER in data:
+        if OLE_ENCRYPTION_MARKER in data or legacy_office_is_encrypted(path):
             raise UnconvertibleDocument(
                 "password-protected (encrypted Office file) -- LibreOffice cannot open it "
                 "without the password; the uploader must re-upload it unprotected",
