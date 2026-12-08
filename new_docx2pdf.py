@@ -151,6 +151,11 @@ else:
 QUEUE_URL = f"{BASE_URL}/api/v1/seller/service/poster/queue/"
 JOB_URL = f"{BASE_URL}/api/v1/seller/service/poster/document/{{doc_id}}/"
 UPLOAD_URL = f"{BASE_URL}/api/v1/seller/service/poster/upload/"
+REJECT_URL = f"{BASE_URL}/api/v1/seller/service/poster/reject/"
+# Cancel a document, with a reason the seller sees, when its file is certain
+# never to render: password-protected, or cut off in storage. Off -> such a
+# document is only written to FAILED_LOG and stays in moderation.
+AUTO_CANCEL_UNCONVERTIBLE = env_bool("AUTO_CANCEL_UNCONVERTIBLE", True)
 # Legacy admin API (superuser token, shared with the admin panel)
 LEGACY_NEXT_URL = f"{BASE_URL}/api/v1/seller/moderation-change/"
 LEGACY_DETAIL_URL = f"{BASE_URL}/api/v1/seller/admin/product-list/{{doc_id}}/"
@@ -260,7 +265,15 @@ class UnconvertibleDocument(Exception):
 
     Raised before LibreOffice runs so the document is recorded once, instead of
     going through convert -> repair -> convert and failing identically twice.
+
+    `reason_code` is set only when the diagnosis is certain enough to cancel
+    the product over it (see reject_document): a password, or an upload cut
+    off in storage. None means "log it, but let a person decide".
     """
+
+    def __init__(self, message, reason_code=None):
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 def make_deadline():
@@ -537,7 +550,8 @@ def prepare_office_file(path: str) -> None:
         if OLE_ENCRYPTION_MARKER in data:
             raise UnconvertibleDocument(
                 "password-protected (encrypted Office file) -- LibreOffice cannot open it "
-                "without the password; the uploader must re-upload it unprotected"
+                "without the password; the uploader must re-upload it unprotected",
+                reason_code="password_protected",
             )
         # A legacy binary .doc/.ppt. LibreOffice detects it by content even
         # under a .docx/.pptx name, so let it through.
@@ -547,7 +561,10 @@ def prepare_office_file(path: str) -> None:
         if head.startswith(b"PK\x03\x04"):
             raise UnconvertibleDocument(
                 "truncated or damaged upload -- it starts as a zip but the zip's "
-                "central directory (its end) is missing; the file in storage is incomplete"
+                "central directory (its end) is missing; the file in storage is incomplete",
+                # download_file already checked the bytes against
+                # Content-Length, so this is the stored file, not our transfer.
+                reason_code="damaged_file",
             )
         preview = head.decode("latin-1", errors="replace")
         raise UnconvertibleDocument(f"not an Office file (starts with {preview!r})")
@@ -1611,6 +1628,49 @@ def record_failure(doc_id, reason):
         print(f"⚠️ Could not write to {FAILED_LOG}: {exc}")
 
 
+def reject_document(doc_id, file_id, reason_code, detail):
+    """Cancel a document on the Soff server with a seller-facing reason.
+
+    Only for failures that are certain (UnconvertibleDocument.reason_code).
+    Left in moderation, such a document never gets a poster, so it never leaves
+    the queue and nobody tells the seller what is wrong. The server turns
+    `reason_code` into the text the seller sees; `detail` is only logged there.
+
+    Never raises: a failed cancel leaves the document exactly where it would
+    have been without this feature, and it is already in FAILED_LOG.
+    """
+    if not AUTO_CANCEL_UNCONVERTIBLE:
+        print(f"ℹ️  AUTO_CANCEL_UNCONVERTIBLE is off; doc_id={doc_id} left in moderation")
+        return False
+    if not USE_SERVICE_API:
+        print(f"ℹ️  Auto-cancel needs the service API (SERVICE_API=1); doc_id={doc_id} left in moderation")
+        return False
+
+    data = {"document_id": doc_id, "reason_code": reason_code, "detail": detail[:1000]}
+    if file_id:
+        data["file_id"] = file_id
+    try:
+        response = session.post(REJECT_URL, json=data, timeout=REQUEST_TIMEOUT)
+    except requests.RequestException as exc:
+        print(f"⚠️  Could not cancel doc_id={doc_id}: {exc}")
+        record_failure(doc_id, f"auto-cancel request failed: {exc!r}")
+        return False
+
+    if response.status_code == 200:
+        body = response.json()
+        if body.get("already_done"):
+            print(f"ℹ️  doc_id={doc_id} was already cancelled")
+        else:
+            print(f"🛑 doc_id={doc_id} CANCELLED ({reason_code}); the seller was told why")
+        return True
+
+    # 409: an admin approved it or it got a poster meanwhile -- not ours to undo.
+    print(f"⚠️  Server refused to cancel doc_id={doc_id}: "
+          f"{response.status_code} {response.text[:300]}")
+    record_failure(doc_id, f"auto-cancel refused: {response.status_code}")
+    return False
+
+
 def generate_docs_for_soff(job):
     """
     Render one document's pages and upload them.
@@ -1628,6 +1688,7 @@ def generate_docs_for_soff(job):
     if deadline is not None:
         print(f"⏱️  Document budget: {DOC_TOTAL_TIMEOUT}s total")
     doc_id = job["document_id"] if isinstance(job, dict) else job
+    file_id = job.get("file_id") if isinstance(job, dict) else None
     try:
         print(f"\n{'#'*80}")
         print(f"🆔 Processing document ID: {doc_id}")
@@ -1817,6 +1878,8 @@ def generate_docs_for_soff(job):
     except UnconvertibleDocument as e:
         print(f"\n🚫 doc_id={doc_id} cannot be rendered: {e}")
         record_failure(doc_id, f"unconvertible: {e}")
+        if e.reason_code:
+            reject_document(doc_id, file_id, e.reason_code, str(e))
 
     except DocumentDeadlineExceeded as e:
         elapsed = time.monotonic() - doc_start
